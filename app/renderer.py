@@ -1464,6 +1464,29 @@ class _PoolWorker:
         self.busy_budget_s: float = 0.0
 
 
+# Default idle duration before BrowserPool tears down Chromium and the
+# Playwright Node driver to release resident RAM (~300-400 MB). Override via
+# TESSERAE_BROWSER_IDLE_S (set to 0 to keep the browser alive indefinitely).
+DEFAULT_IDLE_TIMEOUT_S: Final[float] = 300.0
+_UNSET: Final[object] = object()
+
+
+def _default_idle_timeout_s() -> float | None:
+    raw = os.environ.get("TESSERAE_BROWSER_IDLE_S", "").strip()
+    if not raw:
+        return DEFAULT_IDLE_TIMEOUT_S
+    try:
+        val = float(raw)
+    except ValueError:
+        logger.warning(
+            "ignoring invalid TESSERAE_BROWSER_IDLE_S=%r; using %.0fs",
+            raw,
+            DEFAULT_IDLE_TIMEOUT_S,
+        )
+        return DEFAULT_IDLE_TIMEOUT_S
+    return val if val > 0 else None
+
+
 class BrowserPool:
     """Long-running Chromium owned by a single worker thread.
 
@@ -1477,6 +1500,12 @@ class BrowserPool:
     runtime font cache never leak between dashboards. Only the browser
     process is reused, which is where the ~1.5 s of cold-start lives.
 
+    Idle teardown: both Chromium and the Playwright driver are started lazily
+    on the first request and closed if no request arrives within
+    ``idle_timeout_s`` (default ``DEFAULT_IDLE_TIMEOUT_S`` = 300s, overridden
+    by ``TESSERAE_BROWSER_IDLE_S``; ``0`` or ``None`` disables teardown).
+    The worker thread stays parked with zero wakeups until the next request.
+
     Crash recovery: if Chromium dies under us, the next render relaunches
     it. A caller that gives up cancels its task so the worker skips it
     instead of rendering for nobody. If the worker is still inside one task
@@ -1488,10 +1517,16 @@ class BrowserPool:
 
     _SENTINEL: Final = ()  # signal the worker to drain + exit
 
-    def __init__(self) -> None:
+    def __init__(self, *, idle_timeout_s: float | None | object = _UNSET) -> None:
         self._worker: _PoolWorker | None = None
         self._lock = threading.Lock()
         self._stopped = False
+        if idle_timeout_s is _UNSET:
+            self._idle_timeout_s: float | None = _default_idle_timeout_s()
+        elif isinstance(idle_timeout_s, (int, float)) and not isinstance(idle_timeout_s, bool):
+            self._idle_timeout_s = float(idle_timeout_s) if idle_timeout_s > 0 else None
+        else:
+            self._idle_timeout_s = None
 
     @property
     def _thread(self) -> threading.Thread | None:
@@ -1625,9 +1660,25 @@ class BrowserPool:
         pw: Playwright | None = None
         browser: Browser | None = None
         try:
-            pw = sync_playwright().start()
             while True:
-                item = worker.q.get()
+                has_live = browser is not None or pw is not None
+                timeout = self._idle_timeout_s if has_live else None
+                try:
+                    item = worker.q.get(timeout=timeout)
+                except queue.Empty:
+                    if browser is not None:
+                        with contextlib.suppress(Exception):
+                            browser.close()
+                        browser = None
+                    if pw is not None:
+                        with contextlib.suppress(Exception):
+                            pw.stop()
+                        pw = None
+                    logger.info(
+                        "browser pool idle for %.0fs; closed Chromium and Playwright driver",
+                        self._idle_timeout_s or 0.0,
+                    )
+                    continue
                 if item == self._SENTINEL:
                     break
                 # Narrow the type, non-sentinel items are always
@@ -1642,6 +1693,8 @@ class BrowserPool:
                 worker.busy_since = time.monotonic()
                 worker.busy_budget_s = budget_s
                 try:
+                    if pw is None:
+                        pw = sync_playwright().start()
                     if browser is None or not browser.is_connected():
                         if browser is not None:
                             with contextlib.suppress(Exception):

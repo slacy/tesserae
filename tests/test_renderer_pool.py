@@ -19,7 +19,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from app.renderer import _FONT_WAIT_JS, BrowserPool, RenderRequest, render_to_png
+from app.renderer import (
+    _FONT_WAIT_JS,
+    DEFAULT_IDLE_TIMEOUT_S,
+    BrowserPool,
+    RenderRequest,
+    render_to_png,
+)
 
 
 def test_render_routes_to_pool_when_supplied() -> None:
@@ -168,3 +174,92 @@ def test_task_cancelled_by_its_caller_is_skipped() -> None:
 
 def test_font_wait_is_capped() -> None:
     assert "setTimeout" in _FONT_WAIT_JS
+
+
+def test_pool_closes_browser_and_playwright_after_idle_timeout() -> None:
+    """After idle_timeout_s without work, the worker closes Chromium and stops
+    the Playwright driver so resident RAM drops to zero, and lazily starts
+    both again on the next render."""
+    started_pws: list[MagicMock] = []
+    launched_browsers: list[MagicMock] = []
+    idle_closed = threading.Event()
+
+    def make_pw_cm() -> MagicMock:
+        pw = MagicMock()
+        browser = MagicMock()
+        browser.is_connected.return_value = True
+        pw.chromium.launch.return_value = browser
+
+        def on_stop() -> None:
+            idle_closed.set()
+
+        pw.stop.side_effect = on_stop
+        started_pws.append(pw)
+        launched_browsers.append(browser)
+        cm = MagicMock()
+        cm.start.return_value = pw
+        return cm
+
+    pool = BrowserPool(idle_timeout_s=0.05)
+    with (
+        patch("app.renderer.sync_playwright", side_effect=make_pw_cm),
+        patch("app.renderer._screenshot_one", return_value=b"\x89PNG"),
+    ):
+        try:
+            assert pool.render(RenderRequest(url="http://x/1")) == b"\x89PNG"
+            assert len(started_pws) == 1
+            assert len(launched_browsers) == 1
+
+            assert idle_closed.wait(timeout=5.0)
+            launched_browsers[0].close.assert_called_once()
+            started_pws[0].stop.assert_called_once()
+
+            idle_closed.clear()
+            assert pool.render(RenderRequest(url="http://x/2")) == b"\x89PNG"
+            assert len(started_pws) == 2
+            assert len(launched_browsers) == 2
+        finally:
+            pool.stop(timeout=5.0)
+
+
+@pytest.mark.parametrize("idle_timeout_s", [0, None])
+def test_pool_idle_timeout_disabled_when_none_or_zero(
+    idle_timeout_s: float | None,
+) -> None:
+    pw = MagicMock()
+    browser = MagicMock()
+    browser.is_connected.return_value = True
+    pw.chromium.launch.return_value = browser
+
+    pool = BrowserPool(idle_timeout_s=idle_timeout_s)
+    with (
+        patch("app.renderer.sync_playwright") as spw,
+        patch("app.renderer._screenshot_one", return_value=b"\x89PNG"),
+    ):
+        spw.return_value.start.return_value = pw
+        try:
+            assert pool.render(RenderRequest(url="http://x/1")) == b"\x89PNG"
+            time.sleep(0.05)
+            browser.close.assert_not_called()
+            pw.stop.assert_not_called()
+        finally:
+            pool.stop(timeout=5.0)
+    browser.close.assert_called_once()
+    pw.stop.assert_called_once()
+
+
+def test_pool_idle_timeout_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TESSERAE_BROWSER_IDLE_S", raising=False)
+    assert BrowserPool()._idle_timeout_s == DEFAULT_IDLE_TIMEOUT_S
+
+    monkeypatch.setenv("TESSERAE_BROWSER_IDLE_S", "45")
+    assert BrowserPool()._idle_timeout_s == 45.0
+
+    monkeypatch.setenv("TESSERAE_BROWSER_IDLE_S", "0")
+    assert BrowserPool()._idle_timeout_s is None
+
+    monkeypatch.setenv("TESSERAE_BROWSER_IDLE_S", "-5")
+    assert BrowserPool()._idle_timeout_s is None
+
+    monkeypatch.setenv("TESSERAE_BROWSER_IDLE_S", "not-a-number")
+    assert BrowserPool()._idle_timeout_s == DEFAULT_IDLE_TIMEOUT_S
