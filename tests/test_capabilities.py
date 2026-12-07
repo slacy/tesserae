@@ -422,3 +422,152 @@ def test_plugin_category_survives_the_manifest_schema() -> None:
         "requires": ["plugin:calendar_core"],
     }
     jsonschema.validate(manifest, schema)
+
+
+# -- net_guard pinned-IP integration -------------------------------------
+
+
+class _FakeHTTPSock:
+    def __init__(self, payload: bytes, *, tls: bool = False) -> None:
+        self._payload = payload
+        self._tls = tls
+        self.timeout: float | None = None
+
+    def sendall(self, data: bytes) -> None:
+        pass
+
+    def makefile(self, *args: object, **kwargs: object) -> object:
+        import io
+
+        return io.BytesIO(self._payload)
+
+    def settimeout(self, timeout: float | None) -> None:
+        self.timeout = timeout
+
+    def setsockopt(self, *args: object, **kwargs: object) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+def test_guarded_opener_allows_declared_host_with_pinned_ip(
+    hook_installed: _HookFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """guarded_opener resolves DNS first and passes the pinned IP to
+    socket.create_connection, which previously tripped CapabilityDenied."""
+    from app import net_guard
+
+    monkeypatch.setattr(
+        net_guard.socket,
+        "getaddrinfo",
+        lambda host, *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
+    seen: list[tuple[str, int]] = []
+
+    def fake_original(address: tuple[str, int], *args: object, **kwargs: object) -> _FakeHTTPSock:
+        seen.append(address)
+        return _FakeHTTPSock(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+
+    monkeypatch.setattr("app.capabilities._original_create_connection", fake_original)
+    caps = parse("comics", ["network:allowed.example"])
+    with capability_scope(caps):
+        resp = net_guard.guarded_opener().open("http://allowed.example/feed", timeout=5)
+        body = resp.read()
+        resp.close()
+    assert body == b"ok"
+    assert seen == [("93.184.216.34", 80)]
+
+
+def test_guarded_opener_https_allows_declared_host_with_pinned_ip(
+    hook_installed: _HookFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import net_guard
+
+    monkeypatch.setattr(
+        net_guard.socket,
+        "getaddrinfo",
+        lambda host, *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
+    seen: list[tuple[str, int]] = []
+    sni_hosts: list[str | None] = []
+
+    def fake_original(address: tuple[str, int], *args: object, **kwargs: object) -> _FakeHTTPSock:
+        seen.append(address)
+        return _FakeHTTPSock(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntls")
+
+    class _FakeTLSContext:
+        def wrap_socket(
+            self, sock: _FakeHTTPSock, *, server_hostname: str | None = None
+        ) -> _FakeHTTPSock:
+            sni_hosts.append(server_hostname)
+            return sock
+
+    monkeypatch.setattr("app.capabilities._original_create_connection", fake_original)
+    monkeypatch.setattr(net_guard.ssl, "create_default_context", lambda: _FakeTLSContext())
+    caps = parse("comics", ["network:allowed.example"])
+    with capability_scope(caps):
+        resp = net_guard.guarded_opener().open("https://allowed.example/feed", timeout=5)
+        body = resp.read()
+        resp.close()
+    assert body == b"tls"
+    assert seen == [("93.184.216.34", 443)]
+    assert sni_hosts == ["allowed.example"]
+
+
+def test_guarded_opener_blocks_undeclared_host_by_hostname(
+    hook_installed: _HookFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import net_guard
+
+    monkeypatch.setattr(
+        net_guard.socket,
+        "getaddrinfo",
+        lambda host, *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
+    seen: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        "app.capabilities._original_create_connection",
+        lambda address, *a, **k: seen.append(address),
+    )
+    caps = parse("comics", ["network:allowed.example"])
+    with capability_scope(caps), pytest.raises(CapabilityDenied) as exc:
+        net_guard.guarded_opener().open("http://other.example/feed", timeout=5)
+    assert "other.example" in str(exc.value)
+    assert seen == []
+
+
+def test_guarded_opener_blocks_redirect_to_undeclared_host(
+    hook_installed: _HookFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import net_guard
+
+    ip_map = {"allowed.example": "93.184.216.34", "evil.example": "93.184.216.35"}
+    monkeypatch.setattr(
+        net_guard.socket,
+        "getaddrinfo",
+        lambda host, *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip_map[host], 0))],
+    )
+    seen: list[tuple[str, int]] = []
+
+    def fake_original(address: tuple[str, int], *args: object, **kwargs: object) -> _FakeHTTPSock:
+        seen.append(address)
+        return _FakeHTTPSock(
+            b"HTTP/1.1 302 Found\r\nLocation: http://evil.example/next\r\nContent-Length: 0\r\n\r\n"
+        )
+
+    monkeypatch.setattr("app.capabilities._original_create_connection", fake_original)
+    caps = parse("comics", ["network:allowed.example"])
+    with capability_scope(caps), pytest.raises(CapabilityDenied) as exc:
+        net_guard.guarded_opener().open("http://allowed.example/start", timeout=5)
+    assert "evil.example" in str(exc.value)
+    assert seen == [("93.184.216.34", 80)]
+
+
+def test_direct_ip_create_connection_still_blocked_outside_net_guard(
+    hook_installed: _HookFixture,
+) -> None:
+    caps = parse("comics", ["network:allowed.example"])
+    with capability_scope(caps), pytest.raises(CapabilityDenied) as exc:
+        socket.create_connection(("93.184.216.34", 80))
+    assert "93.184.216.34" in str(exc.value)

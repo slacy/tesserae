@@ -272,6 +272,32 @@ def capability_scope(caps: Capabilities | None) -> Iterator[None]:
         _active.reset(token)
 
 
+@contextmanager
+def approved_host_connection(host: str | bytes) -> Iterator[None]:
+    """Approve a connection by its pre-pin hostname.
+
+    ``app.net_guard`` resolves a hostname to checked IPs and opens sockets to
+    the resolved IP directly so DNS cannot rebind between check and connect.
+    That hands an IP string to ``socket.create_connection``, which isn't in a
+    widget's ``requires: ["network:<host>"]`` allowlist. Wrapping the pinned
+    connect in this context manager checks the original hostname against the
+    active scope and lets the underlying IP socket through.
+    """
+    caps = _active.get()
+    if caps is not None:
+        target = host.decode("ascii", errors="replace") if isinstance(host, bytes) else host
+        if not caps.allows_host(target):
+            raise CapabilityDenied(
+                f"widget {caps.plugin_id!r} tried to connect to {target!r} "
+                "but didn't declare it under requires: in plugin.json"
+            )
+    token = _in_approved_create_connection.set(True)
+    try:
+        yield
+    finally:
+        _in_approved_create_connection.reset(token)
+
+
 # -- socket egress hook -----------------------------------------------
 
 
@@ -292,6 +318,8 @@ def _hooked_create_connection(
     ``aiohttp``'s sync path, etc.), so one hook covers them all.
     Lower-level direct ``socket.socket().connect`` usage isn't
     intercepted here — see :func:`install` for the second hook."""
+    if _in_approved_create_connection.get():
+        return _original_create_connection(address, *args, **kwargs)
     caps = _active.get()
     if caps is not None:
         host = address[0]

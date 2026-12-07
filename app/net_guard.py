@@ -48,6 +48,8 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlparse
 
+from app import capabilities
+
 DEFAULT_TIMEOUT_S: float = 8.0
 DEFAULT_MAX_BYTES: int = 5 * 1024 * 1024  # 5 MiB is plenty for a JSON API
 _USER_AGENT: str = "tesserae/code-source (+https://github.com/dmellok/tesserae)"
@@ -277,9 +279,10 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
         self._pinned = pinned
 
     def connect(self) -> None:
-        self.sock = _connect(
-            self._pinned, self.port, self.timeout, getattr(self, "source_address", None)
-        )
+        with capabilities.approved_host_connection(canonical_host(self.host)):
+            self.sock = _connect(
+                self._pinned, self.port, self.timeout, getattr(self, "source_address", None)
+            )
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -294,9 +297,10 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         deadline = (
             time.monotonic() + self.timeout if isinstance(self.timeout, (int, float)) else None
         )
-        sock = _connect(
-            self._pinned, self.port, self.timeout, getattr(self, "source_address", None)
-        )
+        with capabilities.approved_host_connection(canonical_host(self.host)):
+            sock = _connect(
+                self._pinned, self.port, self.timeout, getattr(self, "source_address", None)
+            )
         try:
             if deadline is not None:
                 left = deadline - time.monotonic()
